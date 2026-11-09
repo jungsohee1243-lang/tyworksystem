@@ -4844,7 +4844,8 @@ ALI_HT_NAME_MAP = {
 # 알리 HT: 아래 단어가 품명에 포함되면 맨 앞에 Processed 추가
 ALI_HT_PROCESSED_PATTERN = re.compile(
     r"(?<![A-Za-z])(?:CASHEW\s+NUTS|HAZELNUTS|MACADAMIA|PEANUTS|"
-    r"WALNUTS|SUNFLOWER|SEEDS|SEED|ALMOND|PECAN|KERNELS|NUTS)(?![A-Za-z])",
+    r"WALNUTS|SUNFLOWER|SEEDS|SEED|ALMOND|PECAN|KERNELS|NUTS|"
+    r"PISTACHIOS|PISTACHIO|BLACK\s+SESAME\s+POWDER|CHESTNUT\s+KERNEL|CHESTNUT)(?![A-Za-z])",
     flags=re.I,
 )
 
@@ -5124,6 +5125,16 @@ def ali_ht_process_excel_to_bytes(uploaded_file):
                 already_seasoned_dried = re.search(r"\bseasoned\s+dried\b", before, flags=re.I) is not None
                 if has_dried and not has_snack and not already_seasoned_dried:
                     after = re.sub(r"\bDried\b", "Seasoned Dried", before, count=1, flags=re.I)
+
+            # 신규 조제 대상은 이미 Processed가 붙어 있어도 V=3을 보장합니다.
+            if ("BETAL" not in before.upper()
+                    and re.search(r"(?<![A-Za-z])(?:PISTACHIOS|PISTACHIO|BLACK\s+SESAME\s+POWDER|CHESTNUT\s+KERNEL|CHESTNUT)(?![A-Za-z])", before, flags=re.I)):
+                v_before = ali_ht_clean_text(df.at[i, col_v])
+                if v_before != "3":
+                    excel_set(i, col_v, "3")
+                    v_changed_cells.add((i, col_v))
+                    add_log("V변경(조제품명)", [i], [i], "V(용도구분)",
+                            v_before, "3", "신규 조제 대상 품명 V=3", i)
 
             if after and before != after:
                 excel_set(i, desc_col, after)
