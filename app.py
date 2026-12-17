@@ -4186,6 +4186,56 @@ def count_hawb_carriers(series):
             counts[carrier] += 1
     return counts
 
+def add_meni_output_columns(ws, hawb_values, ecommerce_code_type):
+    """기존 변환과 색상 표시를 마친 데이터 시트에 신규 D/E열만 추가."""
+    from copy import copy
+    from openpyxl.utils import get_column_letter, column_index_from_string
+
+    if ecommerce_code_type not in ("Y", "N"):
+        raise ValueError("전자상거래코드유형은 Y 또는 N을 선택해주세요.")
+
+    # 기존 D열 이후의 셀 값과 서식을 오른쪽 두 칸으로 이동.
+    ws.insert_cols(4, amount=2)
+
+    # openpyxl은 열 너비/숨김 등의 설정을 자동으로 이동하지 않으므로
+    # 기존 열 설정도 같은 위치만큼 이동한다.
+    old_dimensions = list(ws.column_dimensions.items())
+    ws.column_dimensions.clear()
+    for key, dim in old_dimensions:
+        start = dim.min or column_index_from_string(key)
+        end = dim.max or start
+        ranges = [(start, end)] if end < 4 else (
+            [(start + 2, end + 2)] if start >= 4 else
+            [(start, 3), (6, end + 2)]
+        )
+        for first, last in ranges:
+            shifted = copy(dim)
+            shifted.index = get_column_letter(first)
+            shifted.min, shifted.max = first, last
+            ws.column_dimensions[shifted.index] = shifted
+
+    ws["D1"] = "전자상거래코드유형"
+    ws["E1"] = "택배사코드"
+    for cell in (ws["D1"], ws["E1"]):
+        cell._style = copy(ws["C1"]._style)
+    ws.column_dimensions["D"].width = 24
+    ws.column_dimensions["E"].width = 15
+
+    carrier_codes = {"3": "KOREX", "5": "HANJIN", "7": "KOREX", "9": "HANJIN"}
+    for row, hawb in enumerate(hawb_values, start=2):
+        ws.cell(row=row, column=4, value=ecommerce_code_type)
+        if pd.isna(hawb):
+            continue
+        # 기존 택배사별 집계와 동일한 운송장번호 시작자리 판별.
+        hawb_text = str(hawb).strip()
+        if re.fullmatch(r"\d+\.0", hawb_text):
+            hawb_text = hawb_text[:-2]
+        hawb_text = re.sub(r"[^0-9A-Za-z]", "", hawb_text)
+        carrier_code = carrier_codes.get(hawb_text[:1])
+        if carrier_code:
+            ws.cell(row=row, column=5, value=carrier_code)
+
+
 def normalize_meni_special_chars(value):
     """품명 컬럼에서만 é/É 문자를 e/E로 변경합니다."""
     if pd.isna(value):
@@ -4207,7 +4257,7 @@ def remove_unnecessary_blank_cells(workbook):
                 removed += 1
     return removed
 
-def meni_process_excel_to_bytes(uploaded_file, target_total=None):
+def meni_process_excel_to_bytes(uploaded_file, target_total=None, ecommerce_code_type="Y"):
     df = pd.read_excel(uploaded_file).astype("object")
 
     col_hs    = meni_find_column_name(df.columns, "허용품목코드")
@@ -4743,6 +4793,9 @@ def meni_process_excel_to_bytes(uploaded_file, target_total=None):
             memo[f"A{row}"] = h
             row += 1
 
+        # 모든 변환/색상 표시/메모 작성이 끝난 후 결과에만 D/E열 삽입.
+        add_meni_output_columns(ws, df[col_hawb], ecommerce_code_type)
+
         # 이전 정상 작동 버전의 빈 셀 정리 기능 복원
         remove_unnecessary_blank_cells(wb)
 
@@ -4792,6 +4845,7 @@ def meni_convert_page():
     )
 
     uploaded = st.file_uploader("메니 엑셀 파일 업로드", type=["xlsx", "xls"], key="meni_file")
+    ecommerce_code_type = st.radio("전자상거래코드유형", ["Y", "N"], horizontal=True, key="meni_ecommerce_code_type")
     target_text = st.text_input("목표 총중량(kg) (선택)", placeholder="없으면 비워두세요", key="meni_target")
 
     target_total = None
@@ -4806,7 +4860,7 @@ def meni_convert_page():
         if st.button("✅ 메니변환 실행", type="primary", use_container_width=True, key="meni_run"):
             try:
                 with st.spinner("메니변환 처리 중입니다. 파일 용량에 따라 10초~1분 정도 걸릴 수 있어요..."):
-                    result_bytes, summary = meni_process_excel_to_bytes(uploaded, target_total=target_total)
+                    result_bytes, summary = meni_process_excel_to_bytes(uploaded, target_total=target_total, ecommerce_code_type=ecommerce_code_type)
 
                 st.success("메니변환 완료")
 
@@ -4923,7 +4977,7 @@ def ali_ht_add_log(logs, row_no, hawb, name, tel, field, before, after, reason):
     })
 
 
-def ali_ht_process_excel_to_bytes(uploaded_file):
+def ali_ht_process_excel_to_bytes(uploaded_file, ecommerce_code_type="Y"):
     """알리HT 원본 엑셀을 원본 서식 유지 상태로 직접 수정하고 메모 시트를 추가합니다."""
     from openpyxl.utils import get_column_letter
 
@@ -5716,6 +5770,11 @@ def ali_ht_process_excel_to_bytes(uploaded_file):
         ex_ws.column_dimensions["A"].width = 28
         ex_ws["A1"].font = ex_ws["A1"].font.copy(bold=True)
 
+    # 모든 기존 처리가 끝난 후 데이터 시트에만 신규 D/E열 삽입.
+    add_meni_output_columns(ws, df[col_hawb], ecommerce_code_type)
+    if description_error_indices:
+        add_meni_output_columns(err_ws, df.loc[description_error_indices, col_hawb], ecommerce_code_type)
+
     # 과거 실제 사용하던 빈 셀 정리 방식을 알리 HT에도 동일하게 적용.
     remove_unnecessary_blank_cells(wb)
 
@@ -5746,13 +5805,14 @@ def ali_ht_convert_page():
     )
 
     uploaded = st.file_uploader("알리 HT 엑셀 파일 업로드", type=["xlsx", "xls"], key="ali_ht_file")
+    ecommerce_code_type = st.radio("전자상거래코드유형", ["Y", "N"], horizontal=True, key="ali_ht_ecommerce_code_type")
     st.caption("기준: 같은 수취인+전화번호 합산 150~160불은 143불 우선 보정, 보정 후 150불 이상은 V=3 변경, V=3도 150~160불 보정 후 150불 이상 포함 그룹을 조정하며, 첫 번째 품명부터 영문 없는 품명은 품명오류 시트로 분리합니다.")
 
     if uploaded:
         if st.button("✅ 알리 HT변환 실행", type="primary", use_container_width=True, key="ali_ht_run"):
             try:
                 with st.spinner("알리 HT변환 처리 중입니다..."):
-                    result_bytes, summary = ali_ht_process_excel_to_bytes(uploaded)
+                    result_bytes, summary = ali_ht_process_excel_to_bytes(uploaded, ecommerce_code_type=ecommerce_code_type)
                 st.success("알리 HT변환 완료")
                 st.write("처리 요약")
                 st.dataframe(pd.DataFrame([summary]), use_container_width=True, hide_index=True)
