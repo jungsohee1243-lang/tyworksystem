@@ -2207,6 +2207,7 @@ def topbar():
         "kyungdong": "전자상 경동리스트",
         "address_verify": "주소 / 통관 검증",
         "meni_convert": "메니변환",
+        "ecommerce_import_convert": "전자상거래전용 수입신고변환",
     }
     page_name = page_map.get(st.session_state.page, "메인 대시보드")
     st.markdown(f"""
@@ -2466,6 +2467,19 @@ def ecommerce_page():
         )
         if st.button("알리 HT변환 열기", use_container_width=True, key="open_ali_ht_from_ecom"):
             st.session_state.page = "ali_ht_convert"
+            st.rerun()
+
+
+    c5, _ = st.columns(2, gap="large")
+    with c5:
+        st.markdown(
+            '<div class="dashboard-card"><div class="card-icon">📋</div>'
+            '<div class="card-title">전자상거래전용 수입신고변환</div>'
+            '<div class="card-desc">판매중개자 정보, 상품정보 및 운송장별 NO·상품일련번호를 자동 정리합니다.</div></div>',
+            unsafe_allow_html=True,
+        )
+        if st.button("전자상거래전용 수입신고변환 열기", use_container_width=True, key="open_ecommerce_import_from_ecom"):
+            st.session_state.page = "ecommerce_import_convert"
             st.rerun()
 
 
@@ -5831,6 +5845,154 @@ def ali_ht_convert_page():
         st.info("엑셀 파일을 업로드하면 알리 HT변환을 실행할 수 있습니다.")
 
 
+# ==============================
+# 전자상거래전용 수입신고변환
+# ==============================
+def ecommerce_import_process_excel_to_bytes(uploaded_file):
+    """전용 수입신고서의 지정 열만 수정하며 원본 행/열 순서와 나머지 값을 유지합니다."""
+    file_bytes = uploaded_file.getvalue() if hasattr(uploaded_file, "getvalue") else uploaded_file.read()
+    wb = load_workbook(io.BytesIO(file_bytes))
+    try:
+        ws = wb.active
+        # 판매중개자상호처럼 중복된 헤더가 있으므로 이름뿐 아니라 열 위치도 확인합니다.
+        expected_headers = {
+            "A": "NO", "B": "HBL NO", "H": "품명", "L": "송하인(영문)",
+            "Q": "해외판매자상호", "R": "판매중개자상호",
+            "W": "세부 수량", "X": "세부 단가",
+            "AG": "판매중개자상호", "AH": "판매중개자부호",
+            "AI": "무역거래처상호", "AJ": "무역거래처부호",
+            "AL": "상품일련번호(ITEM)", "AV": "상품명",
+            "AY": "상품수량", "AZ": "상품단가", "BA": "상품단가통화단위",
+            "BC": "세부 통화단위", "BD": "판매업체상호",
+        }
+
+        def normalize_header(value):
+            return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(value or ""))).upper()
+
+        mismatches = [
+            f"{col}열 ({header})" for col, header in expected_headers.items()
+            if normalize_header(ws[f"{col}1"].value) != normalize_header(header)
+        ]
+        if mismatches:
+            raise ValueError("전용 수입신고서 원본 양식과 열 제목이 일치하지 않습니다: " + ", ".join(mismatches))
+
+        def is_blank(value):
+            return value is None or (isinstance(value, str) and not value.strip())
+
+        def copy_value(source, target):
+            # 숫자/문자 등 원래의 셀 값 유형을 유지합니다. 주문번호 등 다른 열은 수정하지 않습니다.
+            target.value = source.value
+            target.data_type = source.data_type
+
+        # 순번은 HBL이 처음 등장한 순서, 일련번호는 각 HBL의 등장 횟수로 결정합니다.
+        hbl_numbers = {}
+        hbl_item_counts = {}
+        item_count = 0
+        broker_replacements = 0
+        for row in range(2, ws.max_row + 1):
+            hbl_cell = ws[f"B{row}"]
+            if is_blank(hbl_cell.value):
+                # 서식만 있는 빈 행은 그대로 둡니다. 실제 데이터가 있는 무송장 행은 오류로 안내합니다.
+                if any(not is_blank(cell.value) for cell in ws[row]):
+                    raise ValueError(f"{row}행의 B열(HBL NO)이 비어 있습니다. 운송장번호를 확인해주세요.")
+                continue
+
+            hbl_key = str(hbl_cell.value).strip()
+            if hbl_key not in hbl_numbers:
+                hbl_numbers[hbl_key] = len(hbl_numbers) + 1
+                hbl_item_counts[hbl_key] = 0
+            hbl_item_counts[hbl_key] += 1
+            item_count += 1
+
+            # A열: 동일 HBL에는 동일 NO. AL열: 동일 HBL 내 001, 002, 003 ...
+            ws[f"A{row}"].value = hbl_numbers[hbl_key]
+            ws[f"AL{row}"].value = f"{hbl_item_counts[hbl_key]:03d}"
+            ws[f"AL{row}"].number_format = "@"
+
+            # AG열이 기준입니다. 이전 알리 송하인 상호만 예외적으로 정식 상호로 변경합니다.
+            broker = ws[f"AG{row}"]
+            if isinstance(broker.value, str) and broker.value.strip() == "CN-AE WEIHAICAINIAO TRADING":
+                broker.value = "AliExpress Korea Holding（Singapore)Pte.Ltd."
+                broker_replacements += 1
+            for target_col in ("R", "AI"):
+                copy_value(broker, ws[f"{target_col}{row}"])
+
+            for source_col, target_col in (
+                ("AH", "AJ"), ("H", "AV"), ("W", "AY"),
+                ("X", "AZ"), ("BC", "BA"), ("L", "BD"),
+            ):
+                copy_value(ws[f"{source_col}{row}"], ws[f"{target_col}{row}"])
+
+            # Q열은 제목과 서식은 유지하고, 데이터 값만 삭제합니다.
+            ws[f"Q{row}"].value = None
+
+        if not item_count:
+            raise ValueError("변환할 데이터가 없습니다. B열(HBL NO)을 확인해주세요.")
+
+        output = io.BytesIO()
+        wb.save(output)
+        return output.getvalue(), {
+            "운송장 수": len(hbl_numbers),
+            "품목 수": item_count,
+            "기존 알리 상호 변경 행 수": broker_replacements,
+        }
+    finally:
+        wb.close()
+
+
+def ecommerce_import_convert_page():
+    import hashlib
+
+    topbar()
+    if st.button("← 전자상거래로 돌아가기", key="ecommerce_import_back"):
+        st.session_state.pop("ecommerce_import_result", None)
+        st.session_state.page = "ecommerce"
+        st.rerun()
+
+    st.markdown(
+        '<div class="content-card"><div class="page-title">📋 전자상거래전용 수입신고변환</div>'
+        '<div class="page-sub">전용 수입신고서의 판매중개자 정보·상품정보·NO·상품일련번호 자동 변환</div></div>',
+        unsafe_allow_html=True,
+    )
+
+    uploaded = st.file_uploader("전용 수입신고서 원본 엑셀 업로드", type=["xlsx"], key="ecommerce_import_file")
+    if uploaded is None:
+        st.session_state.pop("ecommerce_import_result", None)
+        st.info("원본 엑셀 파일을 업로드하면 변환을 실행할 수 있습니다.")
+        return
+
+    # 다른 파일을 업로드하면 이전 결과를 제거하고, 다운로드 시에는 현재 결과를 유지합니다.
+    file_key = (uploaded.name, hashlib.sha256(uploaded.getvalue()).hexdigest())
+    saved_result = st.session_state.get("ecommerce_import_result")
+    if saved_result is not None and saved_result["file_key"] != file_key:
+        st.session_state.pop("ecommerce_import_result", None)
+
+    if st.button("✅ 전자상거래전용 수입신고변환 실행", type="primary", use_container_width=True, key="ecommerce_import_run"):
+        st.session_state.pop("ecommerce_import_result", None)
+        try:
+            with st.spinner("전자상거래전용 수입신고변환 처리 중입니다..."):
+                result_bytes, summary = ecommerce_import_process_excel_to_bytes(uploaded)
+            st.session_state["ecommerce_import_result"] = {
+                "file_key": file_key, "result_bytes": result_bytes, "summary": summary,
+            }
+        except Exception as e:
+            st.error(f"처리 중 오류가 발생했습니다: {e}")
+
+    saved_result = st.session_state.get("ecommerce_import_result")
+    if saved_result is not None:
+        st.success("전자상거래전용 수입신고변환 완료")
+        st.write("처리 요약")
+        st.dataframe(pd.DataFrame([saved_result["summary"]]), use_container_width=True, hide_index=True)
+        st.download_button(
+            "⬇️ 전자상거래전용 수입신고변환 결과 다운로드",
+            saved_result["result_bytes"],
+            file_name=f"{Path(uploaded.name).stem}_변환완료.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+            key="ecommerce_import_download",
+        )
+
+
 if not st.session_state.login:
     login_page()
 else:
@@ -5846,6 +6008,8 @@ else:
         meni_convert_page()
     elif st.session_state.page == "ali_ht_convert":
         ali_ht_convert_page()
+    elif st.session_state.page == "ecommerce_import_convert":
+        ecommerce_import_convert_page()
     elif st.session_state.page == "address_verify":
         address_verify_page()
     elif st.session_state.page == "ecommerce":
